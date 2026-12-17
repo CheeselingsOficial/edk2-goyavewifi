@@ -21,7 +21,4 @@
   DebugLib
   TimerLib
   IoLib
-  UefiBootServicesTableLib
-
-[Protocols]
-  gEfiGraphicsOutputProtocolGuid
+  UefiLib
