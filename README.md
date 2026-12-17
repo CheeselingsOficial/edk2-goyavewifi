@@ -1,7 +1,10 @@
 Attempt to create a minimal EDK2 for Samsung Galaxy Tab E 7.0 WIFI (SM-T113NU) but should work on SM-T116 (3G variant)
 
 ## Status
-Boots to UEFI Shell. See CHANGES.md for the latest fixes (physical MMIO addresses, timer IRQs, keypad, eMMC). USB host is still not implemented.
+Boots to UEFI Shell. See CHANGES.md for the latest fixes (physical MMIO addresses, timer IRQs, keypad). USB host is still not implemented. eMMC yes!
+
+Testing linux armv7 or what do you need to test
+Format /data to FAT in twrp and put files on /data and reboot :D
 
 ## WARNING
 this EDK2 does working only on DEBUG target for now because if you compile on the RELEASE target you have a bug that causes a data abort exception to appear.
@@ -57,5 +60,5 @@ ACPI Tables are from AistopGit's [edk2-exynos5410](https://github.com/AistopGit/
 
 Dominduchami for some changes for 16 Bpp FB in [HtcLeoPkg](https://github.com/HTC-Leo-Revival-Project/HtcLeoPkg) which are not used but i used it for fixing framebuffer.
 
-RadGoodNow for SprdEmmcDxe (Although it's not public, I made some adjustments for goyavewifi, but the timer is still broken.)
+Cheeselings official eMMC fix with claude ai :D
 
