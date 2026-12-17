@@ -26,8 +26,7 @@
 #include <Protocol/KeypadDevice.h>
 #include <Library/IoLib.h>
 #include <Library/DebugLib.h>
-#include <Library/UefiBootServicesTableLib.h>
-#include <Protocol/GraphicsOutput.h>
+#include <Library/UefiLib.h>
 
 #include <Protocol/SimpleTextIn.h>
 
@@ -39,15 +38,18 @@
 #define KPD_KEY_STATUS             0x002C
 
 //
-// KPD_KEY_STATUS holds up to four simultaneously pressed keys, one byte each:
-//   bit 7    : slot valid
-//   bits 6:4 : column
-//   bits 3:0 : row
-// A slot that does not decode to a (row, col) listed in the key table is
-// ignored, so a wrong assumption here can never produce phantom key presses.
+// KPD_KEY_STATUS holds up to four key slots, one byte each. Verified on the
+// tablet with Vol+ (row 0, col 2): idle byte 0x02 -> pressed byte 0x82.
+//   bit 7    : key is DOWN (0 = released; the slot keeps the last position)
+//   bits 6:4 : row
+//   bits 2:0 : column
+// (0x77 = empty slot.) Positions that are not in the key table are ignored.
 //
 #define KPD_SLOT_COUNT             4
-#define KPD_SLOT_VALID             0x80
+#define KPD_SLOT_DOWN              0x80
+
+// Set to 1 to print "K <KEY_STATUS> <INT_RAW>" whenever KEY_STATUS changes
+#define KPD_DEBUG_PRINT            1
 
 #define HOME_GPIO                  113     // gpio_keys: gpio 0x71, active low
 #define NO_GPIO                    0xFFFF
@@ -89,7 +91,7 @@ STATIC KEY_DEF  mKeys[] = {
     .UnicodeChar = CHAR_CARRIAGE_RETURN,
     .NumPos      = 1,
     .Pos         = { { 0, 1 } },
-    .Gpio        = HOME_GPIO,
+    .Gpio        = NO_GPIO,   // HOME_GPIO read a constant 0 in tests; re-enable once verified
   },
 };
 
@@ -139,87 +141,6 @@ KeypadDeviceImplReset (
 }
 
 /**
-  Debug aid that does not depend on the text console: draws the 32 bits of a
-  register as squares at the top-right of the screen on a black strip
-  (white = 1, dark red = 0, bit 31 on the left, a wider gap between nibbles).
-  Row 0 = KEY_STATUS (0x2C), row 1 = INT_RAW (0x08), row 2/3 = the same two
-  registers XOR their idle baseline (green = bit differs from idle).
-  Only redrawn on change.
-**/
-STATIC
-VOID
-ShowBits (
-  IN UINTN   Row,
-  IN UINT32  Value
-  )
-{
-  STATIC EFI_GRAPHICS_OUTPUT_PROTOCOL  *Gop = NULL;
-  STATIC UINT32                        Shown[4] = { 0xA5A5A5A5, 0xA5A5A5A5, 0xA5A5A5A5, 0xA5A5A5A5 };
-  EFI_GRAPHICS_OUTPUT_BLT_PIXEL        Pix;
-  UINTN                                Bit;
-  UINTN                                X0;
-  UINTN                                X;
-  UINTN                                Y;
-
-  #define CELL   24
-  #define GAP    4
-  #define NGAP   8
-  #define TOTAL  (32 * (CELL + GAP) + 7 * NGAP)
-
-  if (Row > 3) {
-    return;
-  }
-
-  if (Gop == NULL) {
-    if (gBS == NULL ||
-        EFI_ERROR (gBS->LocateProtocol (&gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&Gop))) {
-      Gop = NULL;
-      return;
-    }
-  }
-
-  if (Gop->Mode == NULL || Gop->Mode->Info == NULL ||
-      Gop->Mode->Info->HorizontalResolution < TOTAL + 8) {
-    return;
-  }
-
-  if (Shown[Row] == Value) {
-    return;
-  }
-
-  Shown[Row] = Value;
-
-  X0 = Gop->Mode->Info->HorizontalResolution - TOTAL - 4;
-  Y  = 4 + Row * (CELL + 8);
-
-  // black backing strip so console text cannot be confused with the squares
-  Pix.Red = 0; Pix.Green = 0; Pix.Blue = 0; Pix.Reserved = 0;
-  Gop->Blt (Gop, &Pix, EfiBltVideoFill, 0, 0, X0 - 2, Y - 2, TOTAL + 4, CELL + 4, 0);
-
-  X = X0;
-  for (Bit = 0; Bit < 32; Bit++) {
-    if (Row >= 2) {
-      // rows 2/3: bits that differ from the idle baseline -> green
-      if ((Value >> (31 - Bit)) & 1) {
-        Pix.Red = 0;  Pix.Green = 255; Pix.Blue = 0;
-      } else {
-        Pix.Red = 40; Pix.Green = 40;  Pix.Blue = 40;
-      }
-    } else if ((Value >> (31 - Bit)) & 1) {
-      Pix.Red = 255; Pix.Green = 255; Pix.Blue = 255;
-    } else {
-      Pix.Red = 100; Pix.Green = 0;   Pix.Blue = 0;
-    }
-
-    Gop->Blt (Gop, &Pix, EfiBltVideoFill, 0, 0, X, Y, CELL, CELL, 0);
-    X += CELL + GAP;
-    if ((Bit & 3) == 3) {
-      X += NGAP;
-    }
-  }
-}
-
-/**
   Returns a bitmap of the matrix positions currently pressed.
   Bit (Row * 4 + Col) is set for a pressed (Row, Col).
 **/
@@ -246,9 +167,9 @@ ReadMatrix (
   Pressed = 0;
   for (Slot = 0; Slot < KPD_SLOT_COUNT; Slot++) {
     V = (Status >> (8 * Slot)) & 0xFF;
-    if ((V & KPD_SLOT_VALID) != 0) {
-      UINT32  Row = V & 0xF;
-      UINT32  Col = (V >> 4) & 0x7;
+    if ((V & KPD_SLOT_DOWN) != 0) {
+      UINT32  Row = (V >> 4) & 0x7;
+      UINT32  Col = V & 0x7;
 
       if (Row < 2 && Col < 4) {
         Pressed |= 1U << (Row * 4 + Col);
@@ -256,30 +177,16 @@ ReadMatrix (
     }
   }
 
+ #if KPD_DEBUG_PRINT
   {
-    STATIC UINT32  Poll = 0;
-    STATIC UINT32  Base0 = 0;
-    STATIC UINT32  Base1 = 0;
-    UINT32         Raw;
+    STATIC UINT32  Last = 0xDEADBEEF;
 
-    Raw = MmioRead32 (SPRD_KPD_BASE + 0x8);
-
-    // Capture the "idle" baseline once, ~500 polls after start (no key held then)
-    if (Poll < 600) {
-      Poll++;
-      if (Poll == 500) {
-        Base0 = Status;
-        Base1 = Raw;
-      }
-    }
-
-    ShowBits (0, Status);
-    ShowBits (1, Raw);
-    if (Poll >= 500) {
-      ShowBits (2, Status ^ Base0);
-      ShowBits (3, Raw ^ Base1);
+    if (Status != Last) {
+      Last = Status;
+      Print (L"\r\nK %08x %08x\r\n", Status, MmioRead32 (SPRD_KPD_BASE + 0x8));
     }
   }
+ #endif
 
   return Pressed;
 }
